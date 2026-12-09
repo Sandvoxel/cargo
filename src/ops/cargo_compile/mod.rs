@@ -60,7 +60,7 @@ use crate::util::machine_message;
 use crate::util::machine_message::Message as _;
 use crate::util::{CargoResult, StableHasher};
 use crate::workspace::profiles::Profiles;
-use crate::workspace::{PackageId, PackageSet, SourceId, TargetKind, Workspace};
+use crate::workspace::{PackageId, PackageSet, SourceId, Target, TargetKind, Workspace};
 
 mod compile_filter;
 use cargo_util_schemas::core::CrateType;
@@ -427,9 +427,9 @@ pub fn create_bcx<'a, 'gctx>(
         })
         .collect();
 
-    let mut root_units = Vec::new();
-    let mut unit_graph = HashMap::default();
-    let mut scrape_units = Vec::new();
+    // Units differ only by `dep_hash` until `rebuild_unit_graph_shared`; merge after it.
+    let mut resolution_graphs = Vec::new();
+    let mut resolution_roots = Vec::new();
 
     if let Some(logger) = logger {
         let elapsed = ws.gctx().invocation_instant().elapsed().as_secs_f64();
@@ -503,7 +503,7 @@ pub fn create_bcx<'a, 'gctx>(
             Default::default()
         };
 
-        unit_graph.extend(build_unit_dependencies(
+        let unit_graph = build_unit_dependencies(
             ws,
             &pkg_set,
             &resolve,
@@ -516,34 +516,63 @@ pub fn create_bcx<'a, 'gctx>(
             &target_data,
             &profiles,
             interner,
-        )?);
-        root_units.extend(targeted_root_units);
-        scrape_units.extend(targeted_scrape_units);
-    }
-
-    // TODO: In theory, Cargo should also dedupe the roots, but I'm uncertain
-    // what heuristics to use in that case.
-    if build_config.intent.wants_deps_docs() {
-        remove_duplicate_doc(build_config, &root_units, &mut unit_graph);
+        )?;
+        resolution_graphs.push(unit_graph);
+        resolution_roots.push((targeted_root_units, targeted_scrape_units));
     }
 
     let host_kind_requested = build_config
         .requested_kinds
         .iter()
         .any(CompileKind::is_host);
-    // Rebuild the unit graph, replacing the explicit host targets with
-    // CompileKind::Host, removing `artifact_target_for_features` and merging any dependencies
-    // shared with build and artifact dependencies.
-    //
+    // TODO: In theory, Cargo should also dedupe the roots, but I'm uncertain
+    // what heuristics to use in that case.
+    if build_config.intent.wants_deps_docs() {
+        for (graph, (roots, _)) in resolution_graphs.iter_mut().zip(&resolution_roots) {
+            remove_duplicate_doc(build_config, roots, graph, None);
+        }
+    }
+
+    // A package can be documented once per resolution; the earliest resolution's copy is kept.
+    let dedupe_docs = build_config.intent.wants_deps_docs() && resolution_graphs.len() > 1;
+    let mut first_resolution = HashMap::default();
+    let mut root_units = Vec::new();
+    let mut scrape_units = Vec::new();
+    let mut unit_graph = UnitGraph::default();
+    for (i, (resolution_graph, (roots, scrape))) in
+        resolution_graphs.iter().zip(&resolution_roots).enumerate()
+    {
+        // Rebuild the unit graph, replacing the explicit host targets with
+        // CompileKind::Host, removing `artifact_target_for_features` and merging any dependencies
+        // shared with build and artifact dependencies.
+        let (roots, scrape, resolution_graph) = rebuild_unit_graph_shared(
+            interner,
+            resolution_graph,
+            &resolution_graphs,
+            roots,
+            scrape,
+            host_kind_requested.then_some(explicit_host_kind),
+            build_config.compile_time_deps_only,
+        );
+        for (unit, deps) in resolution_graph {
+            if dedupe_docs {
+                first_resolution.entry(unit.clone()).or_insert(i);
+            }
+            unit_graph.entry(unit).or_insert(deps);
+        }
+        root_units.extend(roots);
+        scrape_units.extend(scrape);
+    }
+    if dedupe_docs {
+        remove_duplicate_doc(
+            build_config,
+            &root_units,
+            &mut unit_graph,
+            Some(&first_resolution),
+        );
+        scrape_units.retain(|unit| unit_graph.contains_key(unit));
+    }
     // NOTE: after this point, all units and the unit graph must be immutable.
-    let (root_units, scrape_units, unit_graph) = rebuild_unit_graph_shared(
-        interner,
-        unit_graph,
-        &root_units,
-        &scrape_units,
-        host_kind_requested.then_some(explicit_host_kind),
-        build_config.compile_time_deps_only,
-    );
 
     let units: Vec<_> = unit_graph.keys().sorted().collect();
     let unit_to_index: HashMap<_, _> = units
@@ -836,7 +865,8 @@ fn validate_target_path_as_source_file(
 /// or not regarding `--compile-time-deps` flag.
 fn rebuild_unit_graph_shared(
     interner: &UnitInterner,
-    unit_graph: UnitGraph,
+    unit_graph: &UnitGraph,
+    probe_graphs: &[UnitGraph],
     roots: &[Unit],
     scrape_units: &[Unit],
     to_host: Option<CompileKind>,
@@ -859,7 +889,8 @@ fn rebuild_unit_graph_shared(
                 &mut memo,
                 &mut debuginfo_memo,
                 &mut result,
-                &unit_graph,
+                unit_graph,
+                probe_graphs,
                 root,
                 true,
                 false,
@@ -889,6 +920,7 @@ fn traverse_and_share(
     debuginfo_memo: &mut HashMap<Unit, bool>,
     new_graph: &mut UnitGraph,
     unit_graph: &UnitGraph,
+    probe_graphs: &[UnitGraph],
     unit: &Unit,
     unit_is_root: bool,
     unit_is_for_host: bool,
@@ -914,6 +946,7 @@ fn traverse_and_share(
                 debuginfo_memo,
                 new_graph,
                 unit_graph,
+                probe_graphs,
                 &dep.unit,
                 false,
                 dep.unit_for.is_for_host(),
@@ -979,7 +1012,7 @@ fn traverse_and_share(
         );
 
         // We can now turn the deferred value into its actual final value.
-        profile.debuginfo = if unit_graph.contains_key(&unit_probe) {
+        profile.debuginfo = if probe_graphs.iter().any(|g| g.contains_key(&unit_probe)) {
             // The unit is present in both build time and runtime subgraphs: we canonicalize its
             // level to the other unit's, thus ensuring reuse between the two to optimize build times.
             canonical_debuginfo
@@ -1068,6 +1101,8 @@ fn remove_duplicate_doc(
     build_config: &BuildConfig,
     root_units: &[Unit],
     unit_graph: &mut UnitGraph,
+    // For the merged graph of package feature unification: the first resolution of each unit.
+    first_resolution: Option<&HashMap<Unit, usize>>,
 ) {
     // First, create a mapping of crate_name -> Unit so we can see where the
     // duplicates are.
@@ -1105,10 +1140,11 @@ fn remove_duplicate_doc(
             continue;
         }
         // Prefer target over host if --target was not specified.
-        if build_config
-            .requested_kinds
-            .iter()
-            .all(CompileKind::is_host)
+        if first_resolution.is_none()
+            && build_config
+                .requested_kinds
+                .iter()
+                .all(CompileKind::is_host)
         {
             // Note these duplicates may not be real duplicates, since they
             // might get merged in rebuild_unit_graph_shared. Either way, it
@@ -1144,8 +1180,35 @@ fn remove_duplicate_doc(
                 remaining_units.extend(units);
             }
         }
+        let Some(first_resolution) = first_resolution else {
+            continue;
+        };
         if remaining_units.len() == 1 {
             continue;
+        }
+        // Keep the root when several resolutions document the same package.
+        let mut package_map: HashMap<(PackageId, CompileKind, Target), Vec<Unit>> =
+            HashMap::default();
+        for unit in remaining_units {
+            package_map
+                .entry((unit.pkg.package_id(), unit.kind, unit.target.clone()))
+                .or_default()
+                .push(unit);
+        }
+        for (_key, units) in package_map {
+            if units.len() > 1 {
+                let keep = units
+                    .iter()
+                    .find(|unit| root_units.contains(unit))
+                    .or_else(|| {
+                        units
+                            .iter()
+                            .min_by_key(|unit| (first_resolution[*unit], &unit.features))
+                    })
+                    .unwrap()
+                    .clone();
+                remove(units, "different dependencies", &|unit| *unit != keep);
+            }
         }
         // Are there other heuristics to remove duplicates that would make
         // sense? Maybe prefer path sources over all others?
